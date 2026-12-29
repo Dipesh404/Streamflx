@@ -1,0 +1,6 @@
+{
+  "name": "StreamFlix",
+  "description": "Fast dark-themed WebView streaming app with Brave-like pop-up and redirect blocking for smooth Streamtape playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

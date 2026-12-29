@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">StreamFlix</string>
+    <string name="webview_content_description">StreamFlix streaming interface</string>
+</resources>
