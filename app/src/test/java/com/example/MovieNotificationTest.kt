@@ -88,4 +88,47 @@ class MovieNotificationTest {
     assertEquals(2, capped.size)
     assertEquals(listOf("m3", "m2"), capped.map { it.id })
   }
+
+  @Test
+  fun `parses single SSE movie event and guards against literal null strings`() {
+    val raw =
+      """
+      {
+        "title": "Live Movie",
+        "description": null,
+        "posterUrl": "null",
+        "bannerUrl": "https://i.ibb.co/live.jpg",
+        "category": "Movie",
+        "year": "2027",
+        "createdAt": 9000
+      }
+      """.trimIndent()
+    val item = MovieCatalogNotifier.parseSingleMovieJson("live_1", raw)
+    assertEquals("live_1", item?.id)
+    assertEquals("", item?.description)
+    assertEquals("", item?.posterUrl)
+    assertEquals("https://i.ibb.co/live.jpg", item?.preferredBannerImageUrl)
+    assertEquals("https://i.ibb.co/live.jpg", item?.preferredThumbnailUrl)
+  }
+
+  @Test
+  fun `diffAndPersistSingle notifies only after initialization and never duplicates`() {
+    val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+    ctx.getSharedPreferences("sf_notifications", android.content.Context.MODE_PRIVATE)
+      .edit()
+      .clear()
+      .commit()
+
+    val movies = MovieCatalogNotifier.parseMoviesJson(sampleJson)
+    // First full seed should suppress notifications
+    assertTrue(MovieCatalogNotifier.diffAndPersist(ctx, movies).isEmpty())
+
+    val brandNew =
+      MovieCatalogNotifier.parseSingleMovieJson(
+        "m_live",
+        """{"title":"Instant Drop","createdAt":9999}""",
+      )!!
+    assertTrue(MovieCatalogNotifier.diffAndPersistSingle(ctx, brandNew))
+    assertEquals(false, MovieCatalogNotifier.diffAndPersistSingle(ctx, brandNew))
+  }
 }

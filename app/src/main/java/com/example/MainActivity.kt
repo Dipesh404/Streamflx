@@ -5,10 +5,14 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color as AndroidColor
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -17,6 +21,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
@@ -51,8 +56,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.example.notifications.FirebaseRealtimeMovieWatcher
+import com.example.notifications.MovieCatalogCache
 import com.example.notifications.MovieNotificationHelper
 import com.example.notifications.MovieNotificationScheduler
+import com.example.playback.PlaybackProgressStore
 import com.example.shield.ShieldPolicy
 import com.example.shield.StreamtapeShieldScript
 import com.example.ui.components.ExitConfirmationDialog
@@ -75,9 +83,16 @@ class MainActivity : ComponentActivity() {
   private var isPageReady by mutableStateOf(false)
   private var showExitDialog by mutableStateOf(false)
   private var isRecoveringRenderer = false
+  private var lastCrashRecoveryAt = 0L
+  private var crashRecoveryCount = 0
   private var pendingMovieIdToOpen: String? = null
   private val mainHandler = Handler(Looper.getMainLooper())
   private var hasRequestedNotificationPermission = false
+  private lateinit var progressStore: PlaybackProgressStore
+  private lateinit var realtimeWatcher: FirebaseRealtimeMovieWatcher
+  private var connectivityManager: ConnectivityManager? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  @Volatile private var isOnline = true
 
   private lateinit var backPressedCallback: OnBackPressedCallback
 
@@ -113,7 +128,12 @@ class MainActivity : ComponentActivity() {
           )
       }
 
+    progressStore = PlaybackProgressStore(this)
+    realtimeWatcher = FirebaseRealtimeMovieWatcher(this)
+    registerNetworkObserver()
+
     MovieNotificationHelper.ensureChannel(this)
+    realtimeWatcher.start()
     if (MovieNotificationHelper.hasNotificationPermission(this)) {
       MovieNotificationScheduler.schedulePeriodicCheck(this)
       MovieNotificationScheduler.checkNow(this)
@@ -130,6 +150,7 @@ class MainActivity : ComponentActivity() {
             contract = ActivityResultContracts.RequestPermission()
           ) { granted ->
             if (granted) {
+              realtimeWatcher.reconnectNow()
               MovieNotificationScheduler.schedulePeriodicCheck(this@MainActivity)
               MovieNotificationScheduler.checkNow(this@MainActivity)
             }
@@ -217,19 +238,32 @@ class MainActivity : ComponentActivity() {
 
   private fun recoverFromRendererCrash() {
     if (isRecoveringRenderer || isFinishing || isDestroyed) return
+    val now = System.currentTimeMillis()
+    if (now - lastCrashRecoveryAt > 15_000L) {
+      crashRecoveryCount = 0
+    }
+    if (crashRecoveryCount >= 2) {
+      Log.e("StreamFlix", "Renderer crashed repeatedly; pausing auto-recovery to avoid crash loop")
+      return
+    }
+    crashRecoveryCount++
+    lastCrashRecoveryAt = now
     isRecoveringRenderer = true
+    isPageReady = false
     runOnUiThread {
-      try {
-        if (customView != null) {
-          exitFullscreen()
-        }
-        destroyCurrentWebView()
-        if (!isFinishing && !isDestroyed) {
-          attachNewWebView()
-        }
-      } finally {
-        isRecoveringRenderer = false
+      if (customView != null) {
+        exitFullscreen()
       }
+      destroyCurrentWebView()
+      mainHandler.postDelayed({
+        try {
+          if (!isFinishing && !isDestroyed) {
+            attachNewWebView()
+          }
+        } finally {
+          isRecoveringRenderer = false
+        }
+      }, 400L)
     }
   }
 
@@ -268,7 +302,8 @@ class MainActivity : ComponentActivity() {
         databaseEnabled = true
         mediaPlaybackRequiresUserGesture = false
         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-        cacheMode = WebSettings.LOAD_DEFAULT
+        cacheMode =
+          if (isOnline) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_CACHE_ELSE_NETWORK
         allowFileAccess = true
         allowContentAccess = true
         loadWithOverviewMode = true
@@ -302,12 +337,37 @@ class MainActivity : ComponentActivity() {
         }
       }
 
+      if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+        runCatching {
+          WebViewCompat.addWebMessageListener(
+            this,
+            "sfPlaybackBridge",
+            ShieldPolicy.RESUME_BRIDGE_ORIGIN_RULES,
+          ) { view, message, _, _, replyProxy ->
+            if (view === webView) {
+              handlePlaybackBridgeMessage(message.data, replyProxy)
+            }
+          }
+        }
+      }
+
       webViewClient =
         StreamFlixWebViewClient(
           onRendererCrashed = ::recoverFromRendererCrash,
           onPageReady = {
             isPageReady = true
+            mainHandler.postDelayed({
+              pushPlaybackProgressToWeb()
+              if (!isOnline) {
+                MovieCatalogCache.read(this@MainActivity)?.let { cached ->
+                  pushNativeCatalogCache(cached)
+                }
+              }
+            }, 250L)
             flushPendingMovieDeepLink()
+          },
+          onClearAllProgress = {
+            progressStore.clearAll()
           },
         )
       webChromeClient =
@@ -397,7 +457,7 @@ class MainActivity : ComponentActivity() {
       val action = rawResult?.trim()?.removeSurrounding("\"")
       runOnUiThread {
         when (action) {
-          "closed_player",
+          "closed_player" -> pushPlaybackProgressToWeb()
           "closed_details",
           "closed_search",
           "back_to_settings",
@@ -510,6 +570,107 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  private fun handlePlaybackBridgeMessage(
+    rawData: String?,
+    replyProxy: androidx.webkit.JavaScriptReplyProxy,
+  ) {
+    if (rawData.isNullOrBlank() || isFinishing || isDestroyed || isRecoveringRenderer) return
+    val json = runCatching { JSONObject(rawData) }.getOrNull() ?: return
+    val action = json.optString("action")
+    val videoId = json.optString("videoId")
+
+    when (action) {
+      "save_progress" -> {
+        val pos = json.optDouble("pos", 0.0)
+        val dur = json.optDouble("dur", 0.0)
+        // Save silently without triggering DOM rebuilds during active video playback
+        progressStore.savePosition(videoId, pos, dur)
+      }
+      "get_progress" -> {
+        val saved = progressStore.getPosition(videoId) ?: return
+        val reply =
+          JSONObject()
+            .put("action", "restore")
+            .put("videoId", saved.videoId)
+            .put("pos", saved.positionSec)
+            .put("dur", saved.durationSec)
+        runCatching { replyProxy.postMessage(reply.toString()) }
+      }
+      "clear_progress" -> {
+        progressStore.removePosition(videoId)
+      }
+      "resumed" -> {
+        val pos = json.optDouble("pos", 0.0)
+        if (pos.isFinite() && pos >= 5.0) {
+          val label = PlaybackProgressStore.formatTimestamp(pos)
+          mainHandler.post {
+            Toast.makeText(
+              this,
+              getString(R.string.resume_playback_toast, label),
+              Toast.LENGTH_SHORT,
+            ).show()
+          }
+        }
+      }
+    }
+  }
+
+  private fun pushPlaybackProgressToWeb() {
+    if (isFinishing || isDestroyed || isRecoveringRenderer || !isPageReady) return
+    val active = webView ?: return
+    val payload = progressStore.exportAllAsJson()
+    val js = "if (typeof window.sfSyncNativeProgress === 'function') { window.sfSyncNativeProgress($payload); }"
+    runCatching { active.evaluateJavascript(js, null) }
+  }
+
+  private fun pushNativeCatalogCache(rawCatalogJson: String) {
+    if (isFinishing || isDestroyed || isRecoveringRenderer || !isPageReady) return
+    val active = webView ?: return
+    val quoted = JSONObject.quote(rawCatalogJson)
+    val js =
+      "if (typeof window.sfApplyNativeCatalogCache === 'function') { window.sfApplyNativeCatalogCache($quoted); }"
+    runCatching { active.evaluateJavascript(js, null) }
+  }
+
+  private fun registerNetworkObserver() {
+    val cm = getSystemService(ConnectivityManager::class.java) ?: return
+    connectivityManager = cm
+    isOnline = checkCurrentlyOnline(cm)
+    val callback =
+      object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+          val wasOffline = !isOnline
+          isOnline = true
+          mainHandler.post {
+            webView?.settings?.cacheMode = WebSettings.LOAD_DEFAULT
+            if (wasOffline) {
+              realtimeWatcher.reconnectNow()
+              if (MovieNotificationHelper.hasNotificationPermission(this@MainActivity)) {
+                MovieNotificationScheduler.checkNow(this@MainActivity)
+              }
+            }
+          }
+        }
+
+        override fun onLost(network: Network) {
+          isOnline = checkCurrentlyOnline(cm)
+          if (!isOnline) {
+            mainHandler.post {
+              webView?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+            }
+          }
+        }
+      }
+    networkCallback = callback
+    runCatching { cm.registerDefaultNetworkCallback(callback) }
+  }
+
+  private fun checkCurrentlyOnline(cm: ConnectivityManager): Boolean {
+    val network = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(network) ?: return false
+    return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+  }
+
   override fun onPause() {
     super.onPause()
     webView?.onPause()
@@ -518,10 +679,20 @@ class MainActivity : ComponentActivity() {
   override fun onResume() {
     super.onResume()
     webView?.onResume()
+    if (isPageReady) pushPlaybackProgressToWeb()
+    realtimeWatcher.start()
+    if (MovieNotificationHelper.hasNotificationPermission(this)) {
+      MovieNotificationScheduler.checkNow(this)
+    }
   }
 
   override fun onDestroy() {
     mainHandler.removeCallbacksAndMessages(null)
+    networkCallback?.let { cb ->
+      runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+    }
+    networkCallback = null
+    realtimeWatcher.stop()
     if (customView != null) {
       fullscreenContainer.removeAllViews()
       customView = null

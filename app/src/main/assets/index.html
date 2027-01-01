@@ -517,6 +517,7 @@
       watchProgress = {};
     }
     let catalogSignature = "";
+    let deepLinkHandled = false;
 
     const DEFAULT_SETTINGS = {
       autoHero: true,
@@ -654,7 +655,9 @@
       if (!confirm("Remove all saved resume timestamps?")) return;
       watchProgress = {};
       safeRemoveItem("sf_progress");
+      try { window.location.href = "streamflix://clear-progress"; } catch {}
       updateDataControlStats();
+      renderRows();
       showToast("Watch progress cleared");
     }
 
@@ -672,6 +675,7 @@
       favorites = [];
       watchProgress = {};
       appSettings = { ...DEFAULT_SETTINGS };
+      try { window.location.href = "streamflix://clear-progress"; } catch {}
       if (currentMovie) updateFavButtonUI(currentMovie.id);
       updateDataControlStats();
       renderRows();
@@ -717,9 +721,74 @@
       return parts.join("");
     }
 
-    db.ref("movies").on("value", (snapshot) => {
-      const data = snapshot.val() || {};
-      const nextMovies = Object.keys(data).map((key) => ({ id: key, ...data[key] }));
+    function extractStreamVideoId(item) {
+      if (!item || !item.streamUrl) return "";
+      const val = String(item.streamUrl).trim();
+      const m = val.match(/\/[ev]\/([A-Za-z0-9_-]{4,64})(?:\/|$|\?)/i);
+      if (m) return m[1];
+      if (/^[A-Za-z0-9_-]{4,64}$/.test(val)) return val;
+      return "";
+    }
+
+    function formatResumeTime(sec) {
+      const total = Math.max(0, Math.floor(Number(sec) || 0));
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      const pad = (n) => String(n).padStart(2, "0");
+      return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+    }
+
+    function getMovieProgressInfo(movie) {
+      if (!movie || !watchProgress || typeof watchProgress !== "object") return null;
+      const directId = extractStreamVideoId(movie);
+      if (directId && watchProgress[directId] && watchProgress[directId].pos >= 5) {
+        return watchProgress[directId];
+      }
+      if (movie.seasons) {
+        let latest = null;
+        Object.keys(movie.seasons).forEach((sk) => {
+          (movie.seasons[sk] || []).forEach((ep) => {
+            const epId = extractStreamVideoId(ep);
+            const entry = epId ? watchProgress[epId] : null;
+            if (entry && entry.pos >= 5 && (!latest || (entry.updatedAt || 0) > (latest.updatedAt || 0))) {
+              latest = { ...entry, season: sk, ep: ep.ep };
+            }
+          });
+        });
+        return latest;
+      }
+      return null;
+    }
+
+    let lastSyncedProgressJson = "";
+    window.sfSyncNativeProgress = function(nativeMap) {
+      if (!nativeMap || typeof nativeMap !== "object" || Array.isArray(nativeMap)) return;
+      let serialized = "";
+      try { serialized = JSON.stringify(nativeMap); } catch { return; }
+      if (serialized === lastSyncedProgressJson) return;
+      lastSyncedProgressJson = serialized;
+      watchProgress = nativeMap;
+      safeSetItem("sf_progress", serialized);
+      const playerOpen = !document.getElementById("playerModal").classList.contains("hidden");
+      if (!playerOpen && allMovies.length > 0 && currentPage === "home") renderRows();
+      if (currentMovie && !document.getElementById("detailsModal").classList.contains("hidden")) {
+        updateDetailPlayButtonUI(currentMovie);
+      }
+    };
+
+    function updateDetailPlayButtonUI(movie) {
+      const btn = document.getElementById("detailPlayBtn");
+      if (!btn) return;
+      const info = getMovieProgressInfo(movie);
+      const label = info && info.pos >= 5 ? `Resume • ${formatResumeTime(info.pos)}` : "Play Now";
+      btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" class="w-4 h-4 fill-white stroke-white" stroke-width="2"><polygon points="6 3 20 12 6 21 6 3"/></svg> ${escapeHtml(label)}`;
+    }
+
+    function applyCatalogSnapshot(data, persistLocal = true) {
+      if (!data || typeof data !== "object") return;
+      const nextMovies = Object.keys(data).map((key) => ({ id: key, ...data[key] })).filter((m) => m && m.title);
+      if (nextMovies.length === 0 && allMovies.length > 0) return;
       nextMovies.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
       const nextSignature = JSON.stringify(
@@ -730,6 +799,10 @@
       );
       const isInitialLoad = catalogSignature === "";
       allMovies = nextMovies;
+
+      if (persistLocal && nextMovies.length > 0) {
+        safeSetItem("sf_cached_catalog", JSON.stringify(data));
+      }
 
       document.getElementById("heroSkeleton").classList.add("hidden");
       document.getElementById("heroContent").classList.remove("hidden");
@@ -746,6 +819,20 @@
         }
       }
       handleDeepLinkOnLoad();
+    }
+
+    window.sfApplyNativeCatalogCache = function(rawJson) {
+      if (catalogSignature !== "") return;
+      try {
+        const parsed = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+        if (parsed && typeof parsed === "object") applyCatalogSnapshot(parsed, true);
+      } catch {}
+    };
+
+    window.addEventListener("offline", () => showToast("Offline • Showing cached catalog"));
+
+    db.ref("movies").on("value", (snapshot) => {
+      applyCatalogSnapshot(snapshot.val() || {}, true);
     });
 
     function initHeroSlides(resetTimer = true) {
@@ -858,6 +945,15 @@
         ? ["Trending", "Latest", "Action", "Series", "Drama", "Sci-Fi", "Comedy"]
         : [activeFilter];
 
+      if (activeFilter === "All") {
+        const continueItems = allMovies
+          .map((m) => ({ movie: m, progress: getMovieProgressInfo(m) }))
+          .filter((entry) => entry.progress && entry.progress.pos >= 5)
+          .sort((a, b) => (b.progress.updatedAt || 0) - (a.progress.updatedAt || 0))
+          .map((entry) => entry.movie);
+        if (continueItems.length) container.appendChild(createRow("Continue Watching", continueItems));
+      }
+
       if (activeFilter === "All" && favorites.length > 0) {
         const favMovies = allMovies.filter((m) => favorites.includes(m.id));
         if (favMovies.length) container.appendChild(createRow("My List", favMovies));
@@ -876,16 +972,24 @@
       section.innerHTML = `
         <h2 class="text-lg sm:text-xl font-bold mb-3">${escapeHtml(title)}</h2>
         <div class="flex gap-3 overflow-x-auto no-scrollbar pb-2">
-          ${items.map((m) => `
+          ${items.map((m) => {
+            const prog = getMovieProgressInfo(m);
+            const pct = prog && prog.dur > 0 ? Math.min(100, Math.max(4, Math.round((prog.pos / prog.dur) * 100))) : 0;
+            const barHtml = pct > 0
+              ? `<div class="absolute bottom-0 left-0 right-0 h-1 bg-black/70"><div class="h-full bg-[#E50914]" style="width:${pct}%"></div></div>`
+              : "";
+            return `
             <button data-movie-id="${escapeHtml(m.id)}" class="movie-card group shrink-0 w-32 sm:w-44 text-left focus:outline-none">
               <div class="relative aspect-[2/3] rounded-md overflow-hidden bg-neutral-900 mb-1.5">
                 <img src="${escapeHtml(m.posterUrl || m.bannerUrl || "")}" alt="${escapeHtml(m.title)}" loading="lazy"
                   class="card-img w-full h-full object-cover transition duration-300" />
+                ${barHtml}
               </div>
               <p class="text-xs sm:text-sm font-medium text-neutral-200 truncate group-hover:text-white">${escapeHtml(m.title)}</p>
               <p class="text-[11px] text-neutral-500">${escapeHtml(m.year || "")}${m.duration ? " • " + escapeHtml(m.duration) : ""}</p>
             </button>
-          `).join("")}
+          `;
+          }).join("")}
         </div>
       `;
       return section;
@@ -964,6 +1068,7 @@
       ).join("");
 
       updateFavButtonUI(movie.id);
+      updateDetailPlayButtonUI(movie);
 
       document.getElementById("detailPlayBtn").onclick = () => openPlayerModal(getDefaultPlayTarget(movie));
       document.getElementById("detailShareBtn").onclick = () => shareMovie(movie);
@@ -1103,7 +1208,6 @@
       }
     }
 
-    let deepLinkHandled = false;
     function handleDeepLinkOnLoad() {
       if (deepLinkHandled) return;
       const params = new URLSearchParams(window.location.search);
@@ -1155,7 +1259,59 @@
       }
     });
 
-    lucide.createIcons();
+    const INLINE_LUCIDE_ICONS = {
+      "home": '<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+      "search": '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+      "settings": '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+      "arrow-left": '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+      "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+      "chevron-left": '<path d="m15 18-6-6 6-6"/>',
+      "chevron-right": '<path d="m9 18 6-6-6-6"/>',
+      "play": '<polygon points="6 3 20 12 6 21 6 3"/>',
+      "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+      "share-2": '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" x2="15.42" y1="13.51" y2="17.49"/><line x1="15.41" x2="8.59" y1="6.51" y2="10.49"/>',
+      "database": '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>',
+      "shield": '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+      "file-text": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+      "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
+      "maximize": '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>'
+    };
+
+    function renderAllIcons() {
+      try {
+        if (window.lucide && typeof window.lucide.createIcons === "function") {
+          window.lucide.createIcons();
+        }
+      } catch {}
+      // Built-in offline SVG fallback so every tab & UI icon renders even if CDN fails or is slow
+      document.querySelectorAll("i[data-lucide]").forEach((el) => {
+        const name = el.getAttribute("data-lucide");
+        const body = INLINE_LUCIDE_ICONS[name];
+        if (!body) return;
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("fill", "none");
+        svg.setAttribute("stroke", "currentColor");
+        svg.setAttribute("stroke-width", "2");
+        svg.setAttribute("stroke-linecap", "round");
+        svg.setAttribute("stroke-linejoin", "round");
+        svg.setAttribute("aria-hidden", "true");
+        const cls = el.getAttribute("class") || "";
+        if (cls) svg.setAttribute("class", cls);
+        svg.innerHTML = body;
+        el.replaceWith(svg);
+      });
+    }
+
+    renderAllIcons();
+
+    // Instant preload from local cache AFTER all state variables and handlers are initialized
+    try {
+      const localCachedCatalog = safeJsonParse("sf_cached_catalog", null);
+      if (localCachedCatalog && typeof localCachedCatalog === "object" && Object.keys(localCachedCatalog).length > 0) {
+        applyCatalogSnapshot(localCachedCatalog, false);
+      }
+    } catch {}
   </script>
 </body>
 </html>

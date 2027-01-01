@@ -21,6 +21,7 @@ import com.example.shield.ShieldPolicy
 class StreamFlixWebViewClient(
   private val onRendererCrashed: () -> Unit,
   private val onPageReady: () -> Unit = {},
+  private val onClearAllProgress: () -> Unit = {},
 ) : WebViewClient() {
 
   override fun onPageFinished(view: WebView?, url: String?) {
@@ -32,6 +33,10 @@ class StreamFlixWebViewClient(
 
   override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
     val uri = request?.url
+    if (request?.isForMainFrame == true && uri?.toString() == "streamflix://clear-progress") {
+      onClearAllProgress()
+      return true
+    }
     val allowed = ShieldPolicy.isNavigationAllowed(uri)
     if (!allowed) {
       Log.d(TAG, "Blocked external navigation/redirect: $uri")

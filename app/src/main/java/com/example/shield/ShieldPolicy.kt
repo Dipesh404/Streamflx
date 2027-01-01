@@ -24,6 +24,66 @@ object ShieldPolicy {
    */
   val EMBED_SHIELD_ORIGIN_RULES: Set<String> = setOf("*")
 
+  /**
+   * Explicit HTTPS origin rules for the resume-playback WebMessageListener so Chromium never
+   * attaches the IPC message port to file://, about:blank, Cloudflare, or ad iframes.
+   */
+  val RESUME_BRIDGE_ORIGIN_RULES: Set<String> =
+    setOf(
+      "https://streamtape.com",
+      "https://*.streamtape.com",
+      "https://streamtape.to",
+      "https://*.streamtape.to",
+      "https://streamtape.net",
+      "https://*.streamtape.net",
+      "https://streamtape.xyz",
+      "https://*.streamtape.xyz",
+      "https://streamtape.site",
+      "https://*.streamtape.site",
+      "https://streamtape.cc",
+      "https://*.streamtape.cc",
+      "https://streamtape.cloud",
+      "https://*.streamtape.cloud",
+      "https://streamtape.tech",
+      "https://*.streamtape.tech",
+      "https://streamtape.fun",
+      "https://*.streamtape.fun",
+      "https://streamtape.co",
+      "https://*.streamtape.co",
+      "https://streamta.pe",
+      "https://*.streamta.pe",
+      "https://stape.fun",
+      "https://*.stape.fun",
+      "https://stape.me",
+      "https://*.stape.me",
+      "https://stape.ws",
+      "https://*.stape.ws",
+      "https://strtpe.link",
+      "https://*.strtpe.link",
+      "https://strtape.cloud",
+      "https://*.strtape.cloud",
+      "https://strcloud.link",
+      "https://*.strcloud.link",
+      "https://strtapeadblock.club",
+      "https://*.strtapeadblock.club",
+      "https://strtapeadblock.me",
+      "https://*.strtapeadblock.me",
+      "https://adblockstrtape.link",
+      "https://*.adblockstrtape.link",
+      "https://adblockstrtech.link",
+      "https://*.adblockstrtech.link",
+      "https://adblocktape.wiki",
+      "https://*.adblocktape.wiki",
+      "https://antiadtape.com",
+      "https://*.antiadtape.com",
+      "https://noblocktape.com",
+      "https://*.noblocktape.com",
+      "https://watchadsontape.com",
+      "https://*.watchadsontape.com",
+      "https://streamadblocker.xyz",
+      "https://*.streamadblocker.xyz",
+    )
+
   private val STREAMTAPE_DOMAINS: Set<String> =
     setOf(
       "streamtape.com",

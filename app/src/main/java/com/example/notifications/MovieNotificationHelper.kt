@@ -9,6 +9,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -46,7 +49,16 @@ object MovieNotificationHelper {
       ).apply {
         description = context.getString(R.string.notification_channel_description)
         enableVibration(true)
+        enableLights(true)
+        lightColor = Color.RED
         setShowBadge(true)
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val audioAttrs =
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        setSound(soundUri, audioAttrs)
       }
     manager.createNotificationChannel(channel)
   }
@@ -100,6 +112,8 @@ object MovieNotificationHelper {
         .setContentTitle(movie.title)
         .setContentText(subtitle)
         .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setDefaults(NotificationCompat.DEFAULT_ALL)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
         .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
@@ -147,6 +161,11 @@ object MovieNotificationHelper {
       conn.connectTimeout = IMAGE_TIMEOUT_MS
       conn.readTimeout = IMAGE_TIMEOUT_MS
       conn.instanceFollowRedirects = true
+      conn.setRequestProperty(
+        "User-Agent",
+        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+      )
+      conn.setRequestProperty("Accept", "image/webp,image/png,image/jpeg,image/*;q=0.8")
       if (conn.responseCode !in 200..299) return null
 
       val rawBytes = conn.inputStream.use { it.readBytes() }
