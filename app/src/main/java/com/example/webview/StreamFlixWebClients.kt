@@ -15,12 +15,20 @@ import android.webkit.WebViewClient
 import com.example.shield.ShieldPolicy
 
 /**
- * WebViewClient enforcing Brave-like redirect blocking, safe-mode ad filtering, and graceful
- * renderer-process crash recovery while keeping Streamtape playback smooth and unblocked.
+ * WebViewClient enforcing Brave-like redirect blocking, safe-mode ad filtering, native Chromium
+ * video streaming, and graceful renderer-process crash recovery.
  */
 class StreamFlixWebViewClient(
   private val onRendererCrashed: () -> Unit,
+  private val onPageReady: () -> Unit = {},
 ) : WebViewClient() {
+
+  override fun onPageFinished(view: WebView?, url: String?) {
+    super.onPageFinished(view, url)
+    if (url == null || url.startsWith("file:///android_asset/")) {
+      onPageReady()
+    }
+  }
 
   override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
     val uri = request?.url

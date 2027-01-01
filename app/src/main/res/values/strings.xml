@@ -1,4 +1,18 @@
 <resources>
     <string name="app_name">StreamFlix</string>
     <string name="webview_content_description">StreamFlix streaming interface</string>
+    <string name="splash_logo_description">StreamFlix logo</string>
+    <string name="splash_wordmark">STREAMFLIX</string>
+    <string name="splash_tagline">CINEMA, UNINTERRUPTED</string>
+    <string name="splash_credit">Made by Dipesh</string>
+    <string name="exit_dialog_title">Exit StreamFlix?</string>
+    <string name="exit_dialog_message">Are you sure you want to leave? Any active video playback will stop.</string>
+    <string name="exit_dialog_stay">Stay</string>
+    <string name="exit_dialog_confirm">Exit</string>
+    <string name="exit_icon_description">Exit application</string>
+    <string name="notification_channel_name">New Releases</string>
+    <string name="notification_channel_description">Notifications when new movies or series are uploaded on StreamFlix</string>
+    <string name="notification_badge_movie">New Movie</string>
+    <string name="notification_badge_series">New Series</string>
+    <string name="notification_action_watch">Watch Now</string>
 </resources>

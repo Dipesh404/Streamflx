@@ -1,10 +1,14 @@
 package com.example
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -16,14 +20,22 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -39,12 +51,17 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.example.notifications.MovieNotificationHelper
+import com.example.notifications.MovieNotificationScheduler
 import com.example.shield.ShieldPolicy
 import com.example.shield.StreamtapeShieldScript
+import com.example.ui.components.ExitConfirmationDialog
+import com.example.ui.components.StreamFlixSplashOverlay
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.StreamFlixBackground
 import com.example.webview.StreamFlixWebChromeClient
 import com.example.webview.StreamFlixWebViewClient
+import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
 
@@ -54,7 +71,13 @@ class MainActivity : ComponentActivity() {
   private var customView: View? = null
   private var customViewCallback: WebChromeClient.CustomViewCallback? = null
   private var isFullscreen by mutableStateOf(false)
+  private var showSplash by mutableStateOf(true)
+  private var isPageReady by mutableStateOf(false)
+  private var showExitDialog by mutableStateOf(false)
   private var isRecoveringRenderer = false
+  private var pendingMovieIdToOpen: String? = null
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var hasRequestedNotificationPermission = false
 
   private lateinit var backPressedCallback: OnBackPressedCallback
 
@@ -90,11 +113,41 @@ class MainActivity : ComponentActivity() {
           )
       }
 
+    MovieNotificationHelper.ensureChannel(this)
+    if (MovieNotificationHelper.hasNotificationPermission(this)) {
+      MovieNotificationScheduler.schedulePeriodicCheck(this)
+      MovieNotificationScheduler.checkNow(this)
+    }
+    pendingMovieIdToOpen = intent?.getStringExtra(MovieNotificationHelper.EXTRA_MOVIE_ID)
+
     attachNewWebView()
     setupBackNavigation()
 
     setContent {
       MyApplicationTheme {
+        val notificationPermissionLauncher =
+          rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.RequestPermission()
+          ) { granted ->
+            if (granted) {
+              MovieNotificationScheduler.schedulePeriodicCheck(this@MainActivity)
+              MovieNotificationScheduler.checkNow(this@MainActivity)
+            }
+          }
+
+        // Request POST_NOTIFICATIONS only after the animated splash finishes (API 33+)
+        LaunchedEffect(showSplash) {
+          if (
+            !showSplash &&
+              !hasRequestedNotificationPermission &&
+              Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+              !MovieNotificationHelper.hasNotificationPermission(this@MainActivity)
+          ) {
+            hasRequestedNotificationPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+          }
+        }
+
         val webViewDescription = stringResource(id = R.string.webview_content_description)
         Box(modifier = Modifier.fillMaxSize().background(StreamFlixBackground)) {
           AndroidView(
@@ -116,6 +169,31 @@ class MainActivity : ComponentActivity() {
                 Modifier.fillMaxSize()
                   .background(Color.Black)
                   .testTag("fullscreen_video_container"),
+            )
+          }
+
+          AnimatedVisibility(
+            visible = showSplash && !isFullscreen,
+            exit =
+              fadeOut(animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)) +
+                scaleOut(
+                  targetScale = 1.06f,
+                  animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+                ),
+          ) {
+            StreamFlixSplashOverlay(
+              isPageReady = isPageReady,
+              onSplashComplete = { showSplash = false },
+            )
+          }
+
+          if (showExitDialog) {
+            ExitConfirmationDialog(
+              onStay = { showExitDialog = false },
+              onConfirmExit = {
+                showExitDialog = false
+                exitAppCleanly()
+              },
             )
           }
         }
@@ -224,7 +302,14 @@ class MainActivity : ComponentActivity() {
         }
       }
 
-      webViewClient = StreamFlixWebViewClient(onRendererCrashed = ::recoverFromRendererCrash)
+      webViewClient =
+        StreamFlixWebViewClient(
+          onRendererCrashed = ::recoverFromRendererCrash,
+          onPageReady = {
+            isPageReady = true
+            flushPendingMovieDeepLink()
+          },
+        )
       webChromeClient =
         StreamFlixWebChromeClient(
           onEnterFullscreen = ::enterFullscreen,
@@ -288,18 +373,141 @@ class MainActivity : ComponentActivity() {
     backPressedCallback =
       object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
-          val activeWebView = webView
           when {
+            showExitDialog -> showExitDialog = false
             customView != null -> exitFullscreen()
-            activeWebView != null && activeWebView.canGoBack() -> activeWebView.goBack()
-            else -> {
-              isEnabled = false
-              onBackPressedDispatcher.onBackPressed()
-            }
+            showSplash -> Unit
+            else -> handleWebBackNavigation()
           }
         }
       }
     onBackPressedDispatcher.addCallback(this, backPressedCallback)
+  }
+
+  private fun handleWebBackNavigation() {
+    val activeWebView = webView
+    if (activeWebView == null) {
+      showExitDialog = true
+      return
+    }
+
+    // Deterministically close the active overlay/modal/sub-page inside index.html so Back never
+    // gets trapped inside Streamtape iframe history or loops on ?movie= query state.
+    activeWebView.evaluateJavascript(BACK_NAVIGATION_JS) { rawResult ->
+      val action = rawResult?.trim()?.removeSurrounding("\"")
+      runOnUiThread {
+        when (action) {
+          "closed_player",
+          "closed_details",
+          "closed_search",
+          "back_to_settings",
+          "back_to_home" -> Unit
+          "at_home" -> showExitDialog = true
+          else -> {
+            if (activeWebView.canGoBack()) {
+              activeWebView.goBack()
+            } else {
+              showExitDialog = true
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun exitAppCleanly() {
+    webView?.stopLoading()
+    finish()
+  }
+
+  companion object {
+    private val BACK_NAVIGATION_JS =
+      """
+      (function() {
+        var player = document.getElementById('playerModal');
+        if (player && !player.classList.contains('hidden')) {
+          if (typeof closePlayerModal === 'function') {
+            closePlayerModal(true);
+            try { history.replaceState({ page: (typeof currentPage !== 'undefined' ? currentPage : 'home') }, '', window.location.pathname); } catch (e) {}
+            return 'closed_player';
+          }
+        }
+        var details = document.getElementById('detailsModal');
+        if (details && !details.classList.contains('hidden')) {
+          if (typeof closeDetailsModal === 'function') {
+            closeDetailsModal(true);
+            try { history.replaceState({ page: (typeof currentPage !== 'undefined' ? currentPage : 'home') }, '', window.location.pathname); } catch (e) {}
+            return 'closed_details';
+          }
+        }
+        var search = document.getElementById('searchOverlay');
+        if (search && !search.classList.contains('hidden')) {
+          if (typeof closeSearchOverlay === 'function') {
+            closeSearchOverlay(true);
+            try { history.replaceState({ page: (typeof currentPage !== 'undefined' ? currentPage : 'home') }, '', window.location.pathname); } catch (e) {}
+            return 'closed_search';
+          }
+        }
+        var cur = (typeof currentPage !== 'undefined') ? currentPage : 'home';
+        if (cur === 'datacontrol' || cur === 'privacy' || cur === 'terms') {
+          if (typeof switchPage === 'function') {
+            switchPage('settings', false);
+            try { history.replaceState({ page: 'settings' }, '', window.location.pathname); } catch (e) {}
+            return 'back_to_settings';
+          }
+        }
+        if (cur === 'settings') {
+          if (typeof switchPage === 'function') {
+            switchPage('home', false);
+            try { history.replaceState({ page: 'home' }, '', window.location.pathname); } catch (e) {}
+            return 'back_to_home';
+          }
+        }
+        return 'at_home';
+      })();
+      """.trimIndent()
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    val movieId = intent.getStringExtra(MovieNotificationHelper.EXTRA_MOVIE_ID)
+    if (!movieId.isNullOrBlank()) {
+      pendingMovieIdToOpen = movieId
+      showSplash = false
+      flushPendingMovieDeepLink()
+    }
+  }
+
+  private fun flushPendingMovieDeepLink(attempt: Int = 0) {
+    val movieId = pendingMovieIdToOpen ?: return
+    val activeWebView = webView ?: return
+    if (!isPageReady) return
+
+    val quotedId = JSONObject.quote(movieId)
+    val js =
+      """
+      (function() {
+        if (typeof allMovies !== 'undefined' && Array.isArray(allMovies) && allMovies.length > 0 && typeof openDetailsModalById === 'function') {
+          var found = allMovies.some(function(m) { return m.id === $quotedId; });
+          if (found) {
+            openDetailsModalById($quotedId);
+            return 'opened';
+          }
+          return 'not_found';
+        }
+        return 'waiting';
+      })();
+      """.trimIndent()
+
+    activeWebView.evaluateJavascript(js) { rawResult ->
+      val status = rawResult?.trim()?.removeSurrounding("\"")
+      when {
+        status == "opened" || status == "not_found" -> pendingMovieIdToOpen = null
+        attempt < 16 -> mainHandler.postDelayed({ flushPendingMovieDeepLink(attempt + 1) }, 500L)
+        else -> pendingMovieIdToOpen = null
+      }
+    }
   }
 
   override fun onPause() {
@@ -313,6 +521,7 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
+    mainHandler.removeCallbacksAndMessages(null)
     if (customView != null) {
       fullscreenContainer.removeAllViews()
       customView = null
